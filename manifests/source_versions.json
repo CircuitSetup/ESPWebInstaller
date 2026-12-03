@@ -24,10 +24,10 @@
   "circuitsetup-gdo-default.yaml": {
     "gdolib_version": "1.4.2",
     "project_version": "1.6.2",
-    "source_ref": "64534b0b0c1cad7ab6e7bec963b099d5462a39a3"
+    "source_ref": "ef451d5da8cf3bb25481b72c77b1be435be8e0dc"
   },
   "circuitsetup-gdo-dry-contact.yaml": {
     "project_version": "1.2",
-    "source_ref": "64534b0b0c1cad7ab6e7bec963b099d5462a39a3"
+    "source_ref": "ef451d5da8cf3bb25481b72c77b1be435be8e0dc"
   }
 }
