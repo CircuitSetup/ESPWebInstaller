@@ -17,6 +17,13 @@ BASH = (shutil.which("bash") if os.name != "nt" else
 SECPLUS = "circuitsetup-gdo-default.yaml"
 DRY = "circuitsetup-gdo-dry-contact.yaml"
 SOURCE_REF = "a" * 40
+RAW = "https://raw.githubusercontent.com/CircuitSetup"
+DRY_URL = f"{RAW}/circuitsetup-esphome/master/{DRY}"
+SECPLUS_URL = f"{RAW}/circuitsetup-esphome/master/circuitsetup-secplus-garage-door-opener.yaml"
+LIBRARY_URL = f"{RAW}/gdolib/master/library.json"
+COMPONENT_URL = f"{RAW}/circuitsetup-esphome/{SOURCE_REF}/components/secplus_gdo/__init__.py"
+FETCH_STATE = 'fetch_config_source_state "$CONFIG" master'
+UNAVAILABLE = (503, 22, "")
 SOURCE = '''substitutions:
   project_version: "1.6.0"
 external_components:
@@ -41,11 +48,54 @@ class GdoReleasesTest(unittest.TestCase):
             env={**os.environ, "REPO": ROOT.as_posix(), **env},
         )
 
+    def fetch(self, command, responses, *, delays=(), **env):
+        """Serve (HTTP status, curl exit, body) sequences across Bash subshells."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tmp = root / "tmp"
+            tmp.mkdir()
+            for url, attempts in responses.items():
+                for index, (status, code, body) in enumerate(attempts):
+                    reply = root / f"{Path(url).name}.{index}"
+                    reply.write_bytes(f"{status} {code}\n{body}".encode())
+            result = self.shell(r'''
+curl() {
+  local url="${!#}" output status code
+  local file="$MOCK/${url##*/}" calls=()
+  [[ " $* " == *" -fsSL "* && " $* " == *" --connect-timeout 5 "* &&
+     " $* " == *" --max-time 15 "* && " $* " == *" -w %{http_code} "* &&
+     " $* " != *" --retry"* ]] || { echo "Unexpected curl options: $*" >&2; return 97; }
+  while [[ $# -gt 1 ]]; do
+    if [[ $1 == -o ]]; then output=$2; fi
+    shift
+  done
+  [[ ! -f "$file.calls" ]] || mapfile -t calls < "$file.calls"
+  echo "$url" >> "$file.calls"
+  { read -r status code; cat > "$output"; } < "$file.${#calls[@]}" || return 98
+  printf '%s' "$status"
+  return "$code"
+}
+sleep() { echo "$1" >> "$MOCK/delays"; }
+''' + command, MOCK=root.as_posix(), TMPDIR=tmp.as_posix(), **env)
+            self.assertEqual(list(tmp.iterdir()), [])
+            sleeps = root / "delays"
+            self.assertEqual(sleeps.read_text().splitlines() if sleeps.exists() else [],
+                             [str(delay) for delay in delays], result.stderr)
+            logs = list(root.glob("*.calls"))
+            if result.returncode == 0:
+                self.assertEqual(len(logs), len(responses))
+            for calls in logs:
+                urls = calls.read_text().splitlines()
+                url = urls[0]
+                self.assertIn(url, responses)
+                self.assertEqual(urls, [url] * len(responses[url]), result.stderr)
+            return result
+
     def state(self, config=SECPLUS, source=SOURCE, library="1.4.0", ref=SOURCE_REF):
-        result = self.shell(
-            'curl() { printf \'{"version":"%s"}\\n\' "$LIBRARY"; }; '
+        result = self.fetch(
             'printf "%s" "$SOURCE" | config_source_state "$CONFIG" "$SOURCE_REF"',
-            CONFIG=config, SOURCE=source, LIBRARY=library, SOURCE_REF=ref,
+            {LIBRARY_URL: [(200, 0, json.dumps({"version": library}))]} if config == SECPLUS else {},
+            CONFIG=config, SOURCE=source, SOURCE_REF=ref,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
@@ -89,22 +139,102 @@ class GdoReleasesTest(unittest.TestCase):
     def test_missing_or_invalid_versions_fail(self):
         for source, library in (("substitutions:\n", "1.4.0"), (SOURCE, ""), (SOURCE, "garbage")):
             with self.subTest(source=source, library=library):
-                result = self.shell(
-                    'curl() { printf \'{"version":"%s"}\\n\' "$LIBRARY"; }; '
+                result = self.fetch(
                     'printf "%s" "$SOURCE" | config_source_state "$CONFIG" "$SOURCE_REF"',
-                    CONFIG=SECPLUS, SOURCE=source, LIBRARY=library, SOURCE_REF=SOURCE_REF,
+                    {LIBRARY_URL: [(200, 0, json.dumps({"version": library}))]},
+                    CONFIG=SECPLUS, SOURCE=source, SOURCE_REF=SOURCE_REF,
                 )
                 self.assertNotEqual(result.returncode, 0)
 
     def test_upstream_failure_does_not_return_successful_state(self):
-        result = self.shell('curl() { return 22; }; fetch_config_source_state "$CONFIG" master', CONFIG=SECPLUS)
-        self.assertNotEqual(result.returncode, 0)
+        result = self.fetch(FETCH_STATE, {SECPLUS_URL: [UNAVAILABLE] * 4}, delays=(1, 2, 4), CONFIG=SECPLUS)
+        self.assertEqual(result.returncode, 22)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("invalid source version", result.stderr)
+        for detail in (SECPLUS, SECPLUS_URL, "attempt 4/4", "curl exit 22", "HTTP 503"):
+            self.assertIn(detail, result.stderr)
+
+    def test_transient_http_errors_recover_without_polluting_state(self):
+        for status in (408, 429, 500, 502, 503, 504):
+            with self.subTest(status=status):
+                result = self.fetch(FETCH_STATE, {DRY_URL: [(status, 22, ""), (200, 0, SOURCE)]},
+                                    delays=(1,), CONFIG=DRY)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"project_version": "1.6.0", "source_ref": "master"})
+                for detail in (DRY_URL, "attempt 1/4", f"HTTP {status}", "Retrying"):
+                    self.assertIn(detail, result.stderr)
+
+    def test_transport_errors_recover_and_never_emit_partial_bodies(self):
+        for code in (6, 7, 18, 28, 52, 55, 56):
+            with self.subTest(code=code):
+                failure = (200, code, SOURCE) if code == 18 else ("000", code, "")
+                result = self.fetch('fetch_source_text yaml "$URL"', {DRY_URL: [failure, (200, 0, "complete\n")]},
+                                    delays=(1,), URL=DRY_URL)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, "complete\n")
+                self.assertIn(f"curl exit {code}", result.stderr)
+
+    def test_partial_yaml_with_valid_version_is_never_parsed(self):
+        result = self.fetch(FETCH_STATE, {DRY_URL: [(200, 18, SOURCE)] * 4}, delays=(1, 2, 4), CONFIG=DRY)
+        self.assertEqual(result.returncode, 18)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("HTTP 200", result.stderr)
+        self.assertNotIn("invalid source version", result.stderr)
+
+    def test_permanent_errors_and_non_200_success_fail_immediately(self):
+        for status, code in ((403, 22), (404, 22), (403, 28), ("000", 60), (503, 60), (206, 0)):
+            with self.subTest(status=status, code=code):
+                result = self.fetch(FETCH_STATE, {DRY_URL: [(status, code, SOURCE)]}, CONFIG=DRY)
+                self.assertNotEqual(result.returncode, 0)
+                if code:
+                    self.assertEqual(result.returncode, code)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"curl exit {code}", result.stderr)
+                self.assertNotIn("invalid source version", result.stderr)
+
+    def test_downloaded_yaml_still_requires_a_valid_version(self):
+        for body in ("substitutions:\n", "project_version: invalid\n"):
+            with self.subTest(body=body):
+                result = self.fetch(FETCH_STATE, {DRY_URL: [(200, 0, body)]}, CONFIG=DRY)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"Missing or invalid source version for {DRY}", result.stderr)
+                self.assertNotIn("curl exit", result.stderr)
+
+    def test_gdolib_has_its_own_retry_budget(self):
+        result = self.fetch(FETCH_STATE, {
+            SECPLUS_URL: [UNAVAILABLE, (200, 0, SOURCE)],
+            LIBRARY_URL: [UNAVAILABLE] * 3 + [(200, 0, '{"version":"1.4.0"}')],
+        }, delays=(1, 1, 2, 4), CONFIG=SECPLUS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "project_version": "1.6.0", "source_ref": "master", "gdolib_version": "1.4.0",
+        })
+        self.assertIn(LIBRARY_URL, result.stderr)
+
+    def test_gdolib_fetch_failure_is_distinct_from_invalid_metadata(self):
+        for body in ("", "{}", "bad json", '{"version":123}', '{"version":"1.4"}'):
+            with self.subTest(body=body):
+                result = self.fetch(FETCH_STATE, {
+                    SECPLUS_URL: [(200, 0, SOURCE)], LIBRARY_URL: [(200, 0, body)],
+                }, CONFIG=SECPLUS)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Missing or invalid gdolib version", result.stderr)
+                self.assertNotIn("curl exit", result.stderr)
+        result = self.fetch(FETCH_STATE, {
+            SECPLUS_URL: [(200, 0, SOURCE)], LIBRARY_URL: [("000", 28, "")] * 4,
+        }, delays=(1, 2, 4), CONFIG=SECPLUS)
+        self.assertEqual(result.returncode, 28)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(LIBRARY_URL, result.stderr)
+        self.assertNotIn("invalid gdolib version", result.stderr)
 
     def test_build_pins_source_commit_and_detected_library_version(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "gdo.yaml"
             path.write_text(SOURCE, encoding="utf-8")
-            result = self.shell('curl() { return 0; }; prepare_gdo_config "$CONFIG_PATH" "$STATE"',
+            result = self.fetch('prepare_gdo_config "$CONFIG_PATH" "$STATE"', {COMPONENT_URL: [(200, 0, "")]},
                                 CONFIG_PATH=path.as_posix(), STATE=json.dumps(self.state()))
             self.assertEqual(result.returncode, 0, result.stderr)
             config = path.read_text(encoding="utf-8")
@@ -118,9 +248,9 @@ class GdoReleasesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "gdo.yaml"
             path.write_text(SOURCE.split("esphome:")[0], encoding="utf-8")
-            result = self.shell(
-                'curl() { printf \'GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#v1.4.0"\\n\'; }; '
+            result = self.fetch(
                 'prepare_gdo_config "$CONFIG_PATH" "$STATE"',
+                {COMPONENT_URL: [(200, 0, 'GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#v1.4.0"\n')]},
                 CONFIG_PATH=path.as_posix(), STATE=json.dumps(self.state()),
             )
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -133,14 +263,27 @@ class GdoReleasesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "gdo.yaml"
             path.write_text(SOURCE, encoding="utf-8")
-            result = self.shell(
-                'curl() { printf \'GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#v1.3.2"\\n\'; }; '
+            result = self.fetch(
                 'prepare_gdo_config "$CONFIG_PATH" "$STATE"',
+                {COMPONENT_URL: [(200, 0, 'GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#v1.3.2"\n')]},
                 CONFIG_PATH=path.as_posix(), STATE=json.dumps(self.state()),
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("v1.3.2", result.stderr)
             self.assertIn("v1.4.0", result.stderr)
+
+    def test_yaml_pin_cannot_mask_component_fetch_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "gdo.yaml"
+            path.write_text(SOURCE, encoding="utf-8")
+            result = self.fetch(
+                'prepare_gdo_config "$CONFIG_PATH" "$STATE"', {COMPONENT_URL: [UNAVAILABLE] * 4},
+                delays=(1, 2, 4), CONFIG_PATH=path.as_posix(), STATE=json.dumps(self.state()),
+            )
+            self.assertEqual(result.returncode, 22)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(COMPONENT_URL, result.stderr)
+            self.assertEqual(path.read_text(encoding="utf-8"), SOURCE)
 
     def test_library_only_bump_gets_a_distinct_release_tag(self):
         tags = []
@@ -170,6 +313,7 @@ class GdoReleasesTest(unittest.TestCase):
             ("1.6.1", "1.4.0", "1.2", [SECPLUS]),
             ("1.6.0", "1.4.1", "1.2", [SECPLUS]),
             ("1.6.0", "1.4.0", "1.3", [DRY]),
+            ("1.6.0", "1.4.0", None, None),
         ]
         for project, library, dry, expected in cases:
             with self.subTest(project=project, library=library, dry=dry), tempfile.TemporaryDirectory() as directory:
@@ -180,20 +324,28 @@ class GdoReleasesTest(unittest.TestCase):
                 for config in (SECPLUS, DRY):
                     (root / "firmware" / f"{config[:-5]}-2026.10.1.bin").write_bytes(b"existing")
                 (root / "manifests").mkdir()
-                (root / "manifests/source_versions.json").write_text(json.dumps({
+                snapshot = root / "manifests/source_versions.json"
+                snapshot.write_text(json.dumps({
                     SECPLUS: {"project_version": "1.6.0", "gdolib_version": "1.4.0", "source_ref": SOURCE_REF},
                     DRY: "1.2",
                 }))
                 output = root / "output.txt"
-                result = self.shell('''curl() {
-  case "${@: -1}" in
-    *gdolib*) printf '{"version":"%s"}' "$LIBRARY" ;;
-    *dry-contact*) printf 'substitutions:\\n  project_version: "%s"\\n' "$DRY_VERSION" ;;
-    *) printf '%s\\n# edited without version bump\\n' "$SOURCE" ;;
-  esac
-}
-''' + script, cwd=root, FIRMWARE_FAMILY="gdo", LIBRARY=library, DRY_VERSION=dry,
-                    SOURCE=SOURCE.replace('"1.6.0"', f'"{project}"'), GITHUB_OUTPUT=output.as_posix())
+                before = snapshot.read_bytes()
+                source = SOURCE.replace('"1.6.0"', f'"{project}"') + "\n# edited without version bump\n"
+                dry_source = f'substitutions:\n  project_version: "{dry}"\n'
+                result = self.fetch(script, {
+                    SECPLUS_URL: [(200, 0, source)],
+                    LIBRARY_URL: [(200, 0, json.dumps({"version": library}))],
+                    DRY_URL: [UNAVAILABLE] * 4 if dry is None else [(200, 0, dry_source)],
+                }, delays=(1, 2, 4) if dry is None else (), cwd=root,
+                    FIRMWARE_FAMILY="gdo", GITHUB_OUTPUT=output.as_posix())
+                if dry is None:
+                    self.assertEqual(result.returncode, 22)
+                    self.assertIn(DRY_URL, result.stderr)
+                    self.assertNotIn("invalid source version", result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertEqual(snapshot.read_bytes(), before)
+                    continue
                 self.assertEqual(result.returncode, 0, result.stderr)
                 outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
                 self.assertEqual(json.loads(outputs["files"]), expected)

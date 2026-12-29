@@ -70,6 +70,38 @@ config_raw_url() {
   printf 'https://raw.githubusercontent.com/%s/%s/%s\n' "${CONFIG_REPO[$config]}" "$branch" "$path"
 }
 
+# Scope the cleanup trap to this download, even when the caller sources this file.
+fetch_source_text() (
+  local resource="$1" url="$2" tmp http_status curl_rc attempt max_attempts=4 delay=1
+  local retryable_http='^(408|429|500|502|503|504)$'
+  tmp=$(mktemp) || return $?
+  trap 'rm -f -- "$tmp"' EXIT
+
+  for ((attempt=1; attempt<=max_attempts; attempt++)); do
+    curl_rc=0
+    http_status=$(curl -q -fsSL --connect-timeout 5 --max-time 15 \
+      -o "$tmp" -w '%{http_code}' "$url") || curl_rc=$?
+    if [[ "$curl_rc" == 0 && "$http_status" == 200 ]]; then
+      cat -- "$tmp"
+      return
+    fi
+
+    echo "Failed to fetch $resource from $url (attempt $attempt/$max_attempts, curl exit $curl_rc, HTTP ${http_status:-unknown})" >&2
+    case "$curl_rc" in
+      0|22) [[ "$http_status" =~ $retryable_http ]] || break ;;
+      6|7|18|28|52|55|56)
+        [[ "$http_status" != [45]?? || "$http_status" =~ $retryable_http ]] || break ;;
+      *) break ;;
+    esac
+    (( attempt < max_attempts )) || break
+    echo "Retrying $resource in ${delay}s" >&2
+    sleep "$delay" || return $?
+    delay=$((delay * 2))
+  done
+  (( curl_rc != 0 )) || return 1
+  return "$curl_rc"
+)
+
 extract_yaml_scalar() {
   local key="$1"
   sed -nE "s/.*(^|[[:space:]])${key}:[[:space:]]*[\"']?([^\"'[:space:]#]+).*/\2/p" | head -n 1
@@ -78,7 +110,7 @@ extract_yaml_scalar() {
 # Capture versions before compiling; source_ref records provenance, not a trigger.
 config_source_state() {
   local config="$1" source_ref="$2" project_version gdolib_version
-  project_version=$(extract_yaml_scalar "${CONFIG_VERSION_KEY[$config]}")
+  project_version=$(extract_yaml_scalar "${CONFIG_VERSION_KEY[$config]}") || return $?
   [[ "$project_version" =~ ^[0-9]+(\.[0-9]+)+([a-zA-Z0-9.+-]*)$ ]] || {
     echo "Missing or invalid source version for $config" >&2
     return 1
@@ -86,8 +118,14 @@ config_source_state() {
 
   if [[ "$config" == circuitsetup-gdo-* ]]; then
     if [[ "$config" == circuitsetup-gdo-default.yaml ]]; then
-      gdolib_version=$(curl -fsSL https://raw.githubusercontent.com/CircuitSetup/gdolib/master/library.json \
-        | jq -er '.version | select(type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+([a-zA-Z0-9.+-]*)$"))') || return 1
+      local library_json
+      library_json=$(fetch_source_text "gdolib library.json" \
+        "https://raw.githubusercontent.com/CircuitSetup/gdolib/master/library.json") || return $?
+      gdolib_version=$(jq -er '.version | select(type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+([a-zA-Z0-9.+-]*)$"))' \
+        <<< "$library_json") || {
+        echo "Missing or invalid gdolib version in library.json for $config" >&2
+        return 1
+      }
       jq -cnS --arg project_version "$project_version" --arg source_ref "$source_ref" \
         --arg gdolib_version "$gdolib_version" \
         '{project_version: $project_version, source_ref: $source_ref, gdolib_version: $gdolib_version}'
@@ -101,7 +139,10 @@ config_source_state() {
 }
 
 fetch_config_source_state() {
-  curl -fsSL "$(config_raw_url "$1" "$2" version)" | config_source_state "$1" "$2"
+  local url yaml
+  url=$(config_raw_url "$1" "$2" version) || return $?
+  yaml=$(fetch_source_text "$1" "$url") || return $?
+  config_source_state "$1" "$2" <<< "$yaml"
 }
 
 source_state_version() {
@@ -116,23 +157,25 @@ source_state_version() {
 prepare_gdo_config() {
   local path="$1" state="$2" source_ref gdolib_version component_gdolib
   source_ref=$(jq -er '.source_ref | select(test("^[0-9a-f]{40}$"))' <<< "$state") || return 1
-  sed -i -E "/package_import_url:/!s/@master/@${source_ref}/g; s/ref: master/ref: ${source_ref}/g" "$path"
-  gdolib_version=$(jq -r '.gdolib_version // empty' <<< "$state")
+  gdolib_version=$(jq -r '.gdolib_version // empty' <<< "$state") || return $?
   if [[ -n "$gdolib_version" ]]; then
-    component_gdolib=$(curl -fsSL "https://raw.githubusercontent.com/CircuitSetup/circuitsetup-esphome/${source_ref}/components/secplus_gdo/__init__.py" \
-      | sed -nE '/^GDOLIB_REPOSITORY[[:space:]]*=/p' \
+    local component
+    component=$(fetch_source_text "secplus_gdo/__init__.py" \
+      "https://raw.githubusercontent.com/CircuitSetup/circuitsetup-esphome/${source_ref}/components/secplus_gdo/__init__.py") || return $?
+    component_gdolib=$(sed -nE '/^GDOLIB_REPOSITORY[[:space:]]*=/p' <<< "$component" \
       | bash "$(dirname "${BASH_SOURCE[0]}")/gdolib-release-notes.sh" --extract) || return 1
     if [[ -n "$component_gdolib" && "$component_gdolib" != "v${gdolib_version}" ]]; then
       echo "GDO component pins $component_gdolib; waiting for it to support detected gdolib v${gdolib_version}." >&2
       return 1
     fi
     if grep -Fq 'gdolib=https://github.com/CircuitSetup/gdolib#' "$path"; then
-      sed -i -E "s|(gdolib=https://github.com/CircuitSetup/gdolib#)[^\"'[:space:]]+|\\1v${gdolib_version}|g" "$path"
+      sed -i -E "s|(gdolib=https://github.com/CircuitSetup/gdolib#)[^\"'[:space:]]+|\\1v${gdolib_version}|g" "$path" || return $?
     elif [[ -z "$component_gdolib" ]]; then
       echo "Could not determine the GDO component's gdolib dependency." >&2
       return 1
     fi
   fi
+  sed -i -E "/package_import_url:/!s/@master/@${source_ref}/g; s/ref: master/ref: ${source_ref}/g" "$path"
 }
 
 gdo_release_tag() {
