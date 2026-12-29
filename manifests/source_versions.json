@@ -23,8 +23,8 @@
   "6chan_energy_meter_main_ethernet_waveshare.yaml": "1.8",
   "circuitsetup-gdo-default.yaml": {
     "gdolib_version": "1.5.1",
-    "project_version": "1.7.0",
-    "source_ref": "62782bdf595d3ab45f06a7e35bcd24d73f81ed68"
+    "project_version": "1.7.1",
+    "source_ref": "647381c225bb8682cfc50b74b434020c8dac6612"
   },
   "circuitsetup-gdo-dry-contact.yaml": {
     "project_version": "1.3",
